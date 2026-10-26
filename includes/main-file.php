@@ -2350,7 +2350,7 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
             $is_user_cancelled = in_array($url_status, array('cancelled', 'canceled', 'failed'), true)
                 && ($bucket === 'pending' || $backend_unreachable || $backend_status === '');
 
-            // POS "Pay with card instead" appends ?status=cancelled after calling cancel on the
+            // POS cancel appends ?status=cancelled after calling cancel on the
             // backend, but verify can still briefly return authorized/paid before the cancel is
             // visible — classify_backend_status maps those to "paid" and we would otherwise send
             // the shopper to the thank-you page. Honor the signed URL's abandon hint first.
@@ -2556,7 +2556,7 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
     /**
      * Re-poll the AcountPay API for the order's reference. Used to ensure a
      * "success" webhook never marks an order paid when the live status is
-     * already failed/cancelled (e.g. after POS "Pay with card instead").
+     * already failed/cancelled (e.g. after the customer cancels on the POS).
      *
      * @param WC_Order $order
      * @return array{bucket: string, status: string, error: \WP_Error|null}
