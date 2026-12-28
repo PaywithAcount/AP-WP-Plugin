@@ -703,14 +703,35 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
     }
 
     /**
+     * The payment that decides this order's status. An order can have several
+     * payments (one per attempt): once one of them has paid the order, only
+     * that one counts. Before that, it is the newest attempt.
+     *
+     * @param WC_Order $order
+     * @return string
+     */
+    protected function get_deciding_payment_id($order)
+    {
+        foreach (array('_acountpay_paid_payment_id', '_acountpay_payment_id') as $key) {
+            // Strip tags first — corrupted meta can concatenate digits from logo URLs into a bogus id.
+            $id = preg_replace('/\D/', '', wp_strip_all_tags((string) $order->get_meta($key)));
+            if ($id !== '' && strlen($id) <= 12) {
+                return $id;
+            }
+        }
+        return '';
+    }
+
+    /**
      * Re-poll AcountPay transaction status for this order using the internal
      * payment id (when known) and gateway client id so the API cannot return
      * another merchant's payment that shares the same reference string.
      *
      * @param WC_Order $order
+     * @param string   $payment_id Payment to look up. Defaults to the one that decides the order.
      * @return array|WP_Error
      */
-    public function verify_payment_status_for_order($order)
+    public function verify_payment_status_for_order($order, $payment_id = '')
     {
         if (!isset($this->api) || !$this->api) {
             return new WP_Error('acountpay_no_api', __('API not initialised.', ACOUNTPAY_TEXT_DOMAIN));
@@ -724,11 +745,8 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
             $reference = trim(wp_strip_all_tags((string) $order->get_order_number()));
             $reference = ltrim($reference, '#');
         }
-        // Strip tags first — corrupted meta can concatenate digits from logo URLs into a bogus id.
-        $pid_raw = wp_strip_all_tags((string) $order->get_meta('_acountpay_payment_id'));
-        $payment_id = preg_replace('/\D/', '', $pid_raw);
-        if ($payment_id !== '' && strlen($payment_id) > 12) {
-            $payment_id = '';
+        if ($payment_id === '') {
+            $payment_id = $this->get_deciding_payment_id($order);
         }
 
         return $this->api->verify_payment_status($reference, $payment_id);
@@ -1784,6 +1802,7 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
             $payment_id = isset($response['paymentId']) ? (string) $response['paymentId'] : '';
             if ($payment_id !== '') {
                 $order->update_meta_data('_acountpay_payment_id', $payment_id);
+                $order->delete_meta_data('_acountpay_paid_payment_id');
                 $order->set_transaction_id($payment_id);
                 $callback_url = $this->build_signed_callback_url($order_id, $reference_number, $payment_id);
                 $redirect_url = $this->maybe_replace_redirect_callback($redirect_url, $callback_url);
@@ -2047,6 +2066,7 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
         $payment_id = isset($response['paymentId']) ? (string) $response['paymentId'] : '';
         if ($payment_id !== '') {
             $order->update_meta_data('_acountpay_payment_id', $payment_id);
+            $order->delete_meta_data('_acountpay_paid_payment_id');
             $order->set_transaction_id($payment_id);
             // Re-sign the callback URL with the now-known payment id.
             $callback_url    = $this->build_signed_callback_url($order_id, $reference_number, $payment_id);
@@ -2311,13 +2331,14 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
 
             $url_status = isset($_GET['status']) ? strtolower(sanitize_text_field(wp_unslash($_GET['status']))) : '';
 
-            // Already paid / terminal — bounce to thank-you unless the signed URL carries an
-            // explicit abandon hint from the POS so we can undo a premature processing state.
-            if (in_array($order->get_status(), array('completed', 'processing', 'refunded'), true)) {
-                if (!in_array($url_status, array('cancelled', 'canceled', 'failed'), true)) {
-                    wp_safe_redirect($order->get_checkout_order_received_url());
-                    exit;
-                }
+            $is_abandon_hint = in_array($url_status, array('cancelled', 'canceled', 'failed'), true);
+
+            // Already paid / terminal — bounce to thank-you. With an abandon hint, a
+            // `processing` order is checked with the backend first.
+            $already_paid = $order->get_status() === 'processing';
+            if (in_array($order->get_status(), array('completed', 'refunded'), true) || ($already_paid && !$is_abandon_hint)) {
+                wp_safe_redirect($order->get_checkout_order_received_url());
+                exit;
             }
 
             // Treat the URL `status` as a HINT only — the source of truth is
@@ -2340,6 +2361,13 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
 
             $bucket = $this->classify_backend_status($backend_status);
 
+            // Only the backend can undo an order that is already paid. An
+            // abandon hint without a definite answer changes nothing.
+            if ($already_paid && $bucket === 'pending') {
+                wp_safe_redirect($order->get_checkout_order_received_url());
+                exit;
+            }
+
             // STRICT CANCELLATION: trust a negative URL hint (status=cancelled
             // or status=failed coming back from the POS / bank redirect) when
             // the backend hasn't yet caught up. Without this, an abandoned
@@ -2347,33 +2375,17 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
             // status exists in the PaymentStatus enum) and the customer
             // would otherwise be silently routed to the thank-you page —
             // which looks like a successful order to them.
-            $is_user_cancelled = in_array($url_status, array('cancelled', 'canceled', 'failed'), true)
+            $is_user_cancelled = $is_abandon_hint
                 && ($bucket === 'pending' || $backend_unreachable || $backend_status === '');
 
-            // POS cancel appends ?status=cancelled after calling cancel on the
-            // backend, but verify can still briefly return authorized/paid before the cancel is
-            // visible — classify_backend_status maps those to "paid" and we would otherwise send
-            // the shopper to the thank-you page. Honor the signed URL's abandon hint first.
-            if ($bucket === 'paid' && in_array($url_status, array('cancelled', 'canceled', 'failed'), true)) {
-                $this->log_warning('Payment callback: URL abandon hint conflicts with backend paid; failing order locally (race after POS cancel)', array(
+            // The backend refuses to cancel a payment that is already paid, so
+            // "paid" wins over an abandon hint in the URL.
+            if ($bucket === 'paid' && $is_abandon_hint) {
+                $this->log_warning('Payment callback: customer returned with an abandon hint, but the backend says paid', array(
                     'order_id'       => $order_id,
                     'url_status'     => $url_status,
                     'backend_status' => $backend_status,
                 ));
-                $order->add_order_note(sprintf(
-                    __('Pay by Bank: customer abandoned at POS (URL hint: %1$s) while verification briefly showed %2$s — order marked not paid; webhook must agree with live API before completing.', ACOUNTPAY_TEXT_DOMAIN),
-                    $url_status,
-                    $backend_status
-                ));
-                $order->set_payment_method_title($this->get_stored_payment_method_title());
-                $this->apply_failed_status($order, $url_status ?: 'cancelled');
-                if (function_exists('as_unschedule_all_actions')) {
-                    as_unschedule_all_actions('acountpay_reverify_pending_order', array($order_id), 'acountpay');
-                }
-                $order->save();
-                wc_add_notice(__('Payment was cancelled. Please try again or pick a different payment method.', ACOUNTPAY_TEXT_DOMAIN), 'error');
-                wp_safe_redirect(wc_get_checkout_url());
-                exit;
             }
 
             if ($bucket === 'paid') {
@@ -2503,7 +2515,7 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
     {
         $bucket         = $this->classify_backend_status($backend_status);
         $current_status = $order->get_status();
-        $payment_id     = (string) $order->get_meta('_acountpay_payment_id');
+        $payment_id     = $this->get_deciding_payment_id($order);
 
         if ($backend_status !== '') {
             $order->update_meta_data('_acountpay_status', $backend_status);
@@ -2513,6 +2525,7 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
             // payment_complete() is idempotent; calling on an already-paid
             // order is a no-op (it skips the status transition + email).
             if (!in_array($current_status, array('processing', 'completed'), true)) {
+                $order->update_meta_data('_acountpay_paid_payment_id', $payment_id);
                 $order->payment_complete($payment_id);
             }
             $this->maybe_apply_paid_status_mapping($order);
@@ -2546,6 +2559,7 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
         $note   = $reason !== ''
             ? sprintf(__('Pay by Bank: payment %s.', ACOUNTPAY_TEXT_DOMAIN), $reason)
             : __('Pay by Bank: payment was not completed.', ACOUNTPAY_TEXT_DOMAIN);
+        $order->delete_meta_data('_acountpay_paid_payment_id');
         if ($order->get_status() !== $target) {
             $order->update_status($target, $note);
         } else {
@@ -2559,9 +2573,10 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
      * already failed/cancelled (e.g. after the customer cancels on the POS).
      *
      * @param WC_Order $order
+     * @param string   $payment_id Payment to look up. Defaults to the one that decides the order.
      * @return array{bucket: string, status: string, error: \WP_Error|null}
      */
-    protected function get_live_payment_verification_for_order($order)
+    protected function get_live_payment_verification_for_order($order, $payment_id = '')
     {
         if (!isset($this->api) || !$this->api) {
             return array(
@@ -2570,7 +2585,7 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
                 'error'   => new WP_Error('acountpay_no_api', __('API not initialised.', ACOUNTPAY_TEXT_DOMAIN)),
             );
         }
-        $pid = preg_replace('/\D/', '', (string) $order->get_meta('_acountpay_payment_id'));
+        $pid = preg_replace('/\D/', '', $payment_id !== '' ? (string) $payment_id : $this->get_deciding_payment_id($order));
         $reference = (string) $order->get_meta('_acountpay_reference_number');
         if ($reference === '') {
             $reference = (string) $order->get_order_number();
@@ -2582,7 +2597,7 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
                 'error'   => new WP_Error('acountpay_no_ref', __('No payment reference or payment ID on order.', ACOUNTPAY_TEXT_DOMAIN)),
             );
         }
-        $verify_result = $this->verify_payment_status_for_order($order);
+        $verify_result = $this->verify_payment_status_for_order($order, $payment_id);
         if (is_wp_error($verify_result)) {
             return array(
                 'bucket'  => 'pending',
@@ -2731,6 +2746,46 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
             }
         }
 
+        $is_refund_event = in_array($event, array('payment.refunded', 'payment.partially_refunded'), true)
+            || in_array($status, array('refunded', 'partially_refunded'), true)
+            || in_array($internal_status, array('refunded', 'partially_refunded'), true);
+
+        // Classify the event using the same buckets as the callback handler
+        // so success/failure/refund routing is identical across both paths.
+        // We prefer the high-level `status` field and fall back to the more
+        // granular `internalStatus` (Token.io PaymentStatus enum string) so
+        // newer backend payloads (e.g. internalStatus='authorized') still
+        // map to the right bucket without touching the high-level `status`.
+        $event_bucket = $this->classify_backend_status($status);
+        if ($event_bucket === 'pending' && $internal_status !== '') {
+            $event_bucket = $this->classify_backend_status($internal_status);
+        }
+
+        $is_failure_event = ($event_bucket === 'failed');
+        $is_success_event = ($event_bucket === 'paid');
+
+        // An order can have several payments. A failure or refund of a payment
+        // that does not decide the order (an older attempt that expired, or a
+        // duplicate the merchant paid back) must not change the order.
+        $deciding_payment_id = $this->get_deciding_payment_id($order);
+        $is_other_payment = $payment_id !== '' && $deciding_payment_id !== '' && $payment_id !== $deciding_payment_id;
+        if ($is_other_payment && ($is_failure_event || $is_refund_event)) {
+            $this->log_info('Webhook: event for another payment on this order, order unchanged', array(
+                'order_id'            => $order->get_id(),
+                'payment_id'          => $payment_id,
+                'deciding_payment_id' => $deciding_payment_id,
+                'status'              => $internal_status ?: $status,
+            ));
+            $order->add_order_note(sprintf(
+                __('Pay by Bank: payment %1$s is now %2$s. This order follows payment %3$s, so its status was not changed.', ACOUNTPAY_TEXT_DOMAIN),
+                $payment_id,
+                $internal_status ?: $status,
+                $deciding_payment_id
+            ));
+            wp_send_json(array('received' => true, 'other_payment' => true));
+            return;
+        }
+
         // Stamp metadata so the admin meta box is informative.
         if ($payment_id !== '' && $order->get_meta('_acountpay_payment_id') === '') {
             $order->update_meta_data('_acountpay_payment_id', $payment_id);
@@ -2749,10 +2804,6 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
         $current_status = $order->get_status();
 
         // Refund events first — they can arrive against an already-completed order.
-        $is_refund_event = in_array($event, array('payment.refunded', 'payment.partially_refunded'), true)
-            || in_array($status, array('refunded', 'partially_refunded'), true)
-            || in_array($internal_status, array('refunded', 'partially_refunded'), true);
-
         if ($is_refund_event) {
             $is_partial = ($event === 'payment.partially_refunded') || ($internal_status === 'partially_refunded') || ($status === 'partially_refunded');
             if ($refunded_amount !== null && $refunded_amount > 0) {
@@ -2773,20 +2824,6 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
             wp_send_json(array('received' => true, 'updated' => true, 'kind' => 'refund'));
             return;
         }
-
-        // Classify the event using the same buckets as the callback handler
-        // so success/failure/refund routing is identical across both paths.
-        // We prefer the high-level `status` field and fall back to the more
-        // granular `internalStatus` (Token.io PaymentStatus enum string) so
-        // newer backend payloads (e.g. internalStatus='authorized') still
-        // map to the right bucket without touching the high-level `status`.
-        $event_bucket = $this->classify_backend_status($status);
-        if ($event_bucket === 'pending' && $internal_status !== '') {
-            $event_bucket = $this->classify_backend_status($internal_status);
-        }
-
-        $is_failure_event = ($event_bucket === 'failed');
-        $is_success_event = ($event_bucket === 'paid');
 
         // True duplicate: same eventId redelivered after we already marked this order paid.
         if ($event_id !== '' && $is_success_event && in_array($current_status, array('processing', 'completed'), true)) {
@@ -2826,7 +2863,7 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
         }
 
         if ($is_success_event) {
-            $live = $this->get_live_payment_verification_for_order($order);
+            $live = $this->get_live_payment_verification_for_order($order, $payment_id);
             if ($live['error']) {
                 $this->log_warning('Webhook: success event but live verification request failed; not marking paid', array(
                     'order_id' => $order->get_id(),
@@ -2853,7 +2890,7 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
                     $live['status'] !== '' ? $live['status'] : __('empty', ACOUNTPAY_TEXT_DOMAIN),
                     $live['bucket']
                 ));
-                if ($live['bucket'] === 'failed') {
+                if ($live['bucket'] === 'failed' && !$is_other_payment) {
                     $this->apply_failed_status($order, $live['status'] ?: 'live_verify_failed');
                 }
                 $this->mark_webhook_event_id_terminal($order, $event_id);
@@ -2870,7 +2907,14 @@ class AcountPay_Payment_Gateway extends WC_Payment_Gateway_CC
                 $live['status']
             ));
             if ($current_status !== 'processing' && $current_status !== 'completed') {
+                $order->update_meta_data('_acountpay_paid_payment_id', $payment_id !== '' ? $payment_id : $deciding_payment_id);
                 $order->payment_complete($payment_id);
+            } elseif ($is_other_payment) {
+                $order->add_order_note(sprintf(
+                    __('Pay by Bank: payment %1$s was also received, but payment %2$s already paid this order. The customer may have paid twice.', ACOUNTPAY_TEXT_DOMAIN),
+                    $payment_id,
+                    $deciding_payment_id
+                ));
             }
             $this->maybe_apply_paid_status_mapping($order);
             $this->mark_webhook_event_id_terminal($order, $event_id);

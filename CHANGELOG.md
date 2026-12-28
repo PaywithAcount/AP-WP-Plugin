@@ -7,6 +7,26 @@ The plugin follows [Semantic Versioning](https://semver.org/) once it leaves
 2.x. Until then, the major number tracks the AcountPay payment-link API
 generation (v2 → 2.x).
 
+## 2.1.26 — 2026-12-28
+
+### Fixed
+
+- **Paid orders marked as failed when the customer returned with
+  `status=cancelled`.** The plugin now follows the AcountPay API. If the API
+  says the payment is paid, the order is paid and the customer sees the
+  thank-you page.
+- **Old payment attempts changing a paid order.** When an order has more than
+  one payment, a failure or refund of another payment no longer changes the
+  order. It is added as an order note. The background re-check follows the
+  same rule.
+- **Payment on an older attempt.** If the customer completes an earlier
+  payment link, the order is now marked as paid.
+
+### Added
+
+- An order note when a second payment is received for an order in *Processing*,
+  so a double payment can be refunded.
+
 ## 2.1.25 — 2026-10-15
 
 ### Added
